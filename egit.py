@@ -7,34 +7,30 @@ from tensorflow.keras.models import Sequential
 import pathlib
 import os
 import pickle
+import time
 
-# --- 1. AYARLAR ---
-data_dir = pathlib.Path("augment") # Augmentation yapılmış klasör
-batch_size = 32
-img_height = 64
-img_width = 64
-epochs = 100 
+tf.config.threading.set_intra_op_parallelism_threads(8)
+tf.config.threading.set_inter_op_parallelism_threads(8)
 
 print(f"TensorFlow Version: {tf.__version__}")
+print(f"GPU: {len(tf.config.list_physical_devices('GPU'))} adet")
 
-# Klasör kontrolü
+data_dir = pathlib.Path("augment")
+batch_size = 32
+img_height = 128  
+img_width = 128
+epochs = 100
+
 if not data_dir.exists():
-    raise SystemExit(f"HATA: '{data_dir}' klasörü bulunamadı! Lütfen önce augmentation kodunu çalıştırın.")
+    raise SystemExit(f"HATA: '{data_dir}' klasörü bulunamadı!")
 
-print("Veri seti taranıyor...")
-
-# --- GUARANTEE: Klasörlerden deterministik sınıf sırası al ---
-# Bu kısım modelin her seferinde aynı harfe aynı ID'yi vermesini garanti eder.
 class_names_sorted = sorted([p.name for p in data_dir.iterdir() if p.is_dir() and not p.name.startswith('.')])
 
 if len(class_names_sorted) == 0:
     raise SystemExit(f"HATA: '{data_dir}' içinde sınıf klasörü bulunamadı!")
 
-print(f"BELİRLENEN SINIF SIRASI ({len(class_names_sorted)} sınıf):")
-print(class_names_sorted)
+print(f"SINIFLAR ({len(class_names_sorted)} adet): {class_names_sorted[:5]}... ")
 
-# --- 2. VERİ YÜKLEME ---
-# Eğitim Seti
 train_ds = tf.keras.utils.image_dataset_from_directory(
   data_dir,
   validation_split=0.2,
@@ -42,10 +38,10 @@ train_ds = tf.keras.utils.image_dataset_from_directory(
   seed=123,
   image_size=(img_height, img_width),
   batch_size=batch_size,
-  class_names=class_names_sorted # Sıralamayı zorunlu kılıyoruz
+  class_names=class_names_sorted,
+  color_mode='grayscale'  
 )
 
-# Doğrulama Seti
 val_ds = tf.keras.utils.image_dataset_from_directory(
   data_dir,
   validation_split=0.2,
@@ -53,126 +49,132 @@ val_ds = tf.keras.utils.image_dataset_from_directory(
   seed=123,
   image_size=(img_height, img_width),
   batch_size=batch_size,
-  class_names=class_names_sorted
+  class_names=class_names_sorted,
+  color_mode='grayscale' 
 )
 
-# Sınıf isimlerini kaydetme (Tahmin aşamasında gerekli)
 class_names = class_names_sorted
 num_classes = len(class_names)
 
-# 1) Pickle olarak kaydet (Python için)
+# Sınıf kaydet
 with open('sinif_isimleri.pkl', 'wb') as f:
     pickle.dump(class_names, f)
 
-# 2) TXT olarak kaydet (Gözle kontrol için)
 with open('siniflar.txt', 'w', encoding='utf-8') as f:
     for name in class_names:
         f.write(name + '\n')
 
 print("✅ Sınıf listeleri kaydedildi.")
 
-# Performans Optimizasyonu (Cache ve Prefetch)
+
 AUTOTUNE = tf.data.AUTOTUNE
 train_ds = train_ds.cache().shuffle(1000).prefetch(buffer_size=AUTOTUNE)
 val_ds = val_ds.cache().prefetch(buffer_size=AUTOTUNE)
 
-# --- 3. MODEL MİMARİSİ (GÜÇLENDİRİLMİŞ) ---
 model = Sequential([
-    # Giriş Katmanı
-    layers.Input(shape=(img_height, img_width, 3)),
+
+    layers.Input(shape=(img_height, img_width, 1)),
+    
+
     layers.Rescaling(1./255),
     
-    # 1. Blok (Özellik Çıkarımı)
-    layers.Conv2D(32, 3, padding='same', activation='relu'),
-    layers.BatchNormalization(), # Modeli stabilize eder ve hızlandırır
-    layers.MaxPooling2D(),
+
+    layers.Conv2D(32, (3, 3), activation='relu'),
+    layers.MaxPooling2D((2, 2)),
     
-    # 2. Blok
-    layers.Conv2D(64, 3, padding='same', activation='relu'),
-    layers.BatchNormalization(),
-    layers.MaxPooling2D(),
+
+    layers.Conv2D(64, (3, 3), activation='relu'),
+    layers.MaxPooling2D((2, 2)),
     
-    # 3. Blok
-    layers.Conv2D(128, 3, padding='same', activation='relu'),
-    layers.BatchNormalization(),
-    layers.MaxPooling2D(),
-    
-    # 4. Blok (Derinlik arttı)
-    layers.Conv2D(256, 3, padding='same', activation='relu'),
-    layers.BatchNormalization(),
-    layers.MaxPooling2D(),
-    
-    layers.Dropout(0.5), # Ezberlemeyi önlemek için
-    
-    layers.Flatten(),
-    
-    # Tam Bağlantılı Katman (Dense)
-    layers.Dense(512, activation='relu'), # Kapasite artırıldı
-    layers.Dropout(0.3),
-    
-    # Çıkış Katmanı
-    layers.Dense(num_classes, activation='softmax') 
+
+    layers.Flatten(), 
+    layers.Dense(64, activation='relu'),
+    layers.Dense(num_classes, activation='softmax')
 ])
 
-# --- 4. DERLEME ---
-model.compile(optimizer='adam',
-              loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=False),
-              metrics=['accuracy'])
+model.compile(
+    optimizer=tf.keras.optimizers.Adam(
+        learning_rate=0.001,  
+        beta_1=0.9,
+        beta_2=0.999
+    ),
+    loss='sparse_categorical_crossentropy',
+    metrics=['accuracy']
+)
 
 model.summary()
 
-# --- 5. CALLBACKS (Geri Çağırmalar) ---
-# En iyi modeli kaydet
+
 checkpoint = tf.keras.callbacks.ModelCheckpoint(
-    filepath='en_iyi_gokturkce_model.h5',
+    filepath='128.h5',
     save_best_only=True,
     monitor='val_accuracy',
     mode='max',
     verbose=1
 )
 
-# İlerleme durursa eğitimi erken bitir
-early_stopping = tf.keras.callbacks.EarlyStopping(
+early_stop = tf.keras.callbacks.EarlyStopping(
     monitor='val_loss',
-    patience=10, # 10 epoch boyunca gelişme olmazsa dur
-    restore_best_weights=True
+    patience=20, 
+    restore_best_weights=True,
+    verbose=1
 )
 
-# --- 6. EĞİTİM ---
-print("Eğitim başlıyor...")
+
+
+
+
+
+start = time.time()
+
 history = model.fit(
-  train_ds,
-  validation_data=val_ds,
-  epochs=epochs,
-  callbacks=[checkpoint, early_stopping]
+    train_ds,
+    validation_data=val_ds,
+    epochs=epochs,
+    callbacks=[checkpoint, early_stop]
 )
 
-# --- 7. SONUÇ GRAFİKLERİ ---
+elapsed = (time.time() - start) / 60
+
+
 acc = history.history['accuracy']
 val_acc = history.history['val_accuracy']
 loss = history.history['loss']
 val_loss = history.history['val_loss']
 
-real_epochs = range(len(acc))
+plt.figure(figsize=(14, 6))
 
-plt.figure(figsize=(12, 5))
-
-# Başarı Grafiği
 plt.subplot(1, 2, 1)
-plt.plot(real_epochs, acc, label='Eğitim Başarısı (Train)')
-plt.plot(real_epochs, val_acc, label='Doğrulama Başarısı (Validation)')
-plt.legend(loc='lower right')
-plt.title('Doğruluk (Accuracy)')
-plt.grid(True)
+plt.plot(acc, 'b-', label='Train', linewidth=2)
+plt.plot(val_acc, 'r-', label='Validation', linewidth=2)
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.legend()
+plt.title('Accuracy (Grayscale - Anti-Overfitting)')
+plt.grid(True, alpha=0.3)
 
-# Kayıp Grafiği
 plt.subplot(1, 2, 2)
-plt.plot(real_epochs, loss, label='Eğitim Kaybı (Train)')
-plt.plot(real_epochs, val_loss, label='Doğrulama Kaybı (Validation)')
-plt.legend(loc='upper right')
-plt.title('Kayıp (Loss)')
-plt.grid(True)
+plt.plot(loss, 'b-', label='Train', linewidth=2)
+plt.plot(val_loss, 'r-', label='Validation', linewidth=2)
+plt.xlabel('Epoch')
+plt.ylabel('Loss')
+plt.legend()
+plt.title('Loss (Grayscale - Anti-Overfitting)')
+plt.grid(True, alpha=0.3)
 
+plt.tight_layout()
 plt.show()
 
-print(f"🏁 İşlem tamamlandı. Model 'en_iyi_gokturkce_model.h5' olarak kaydedildi.")
+# SONUÇLAR
+print("\n" + "="*60)
+print("🏁 EĞİTİM BİTTİ!")
+print("="*60)
+print(f"⏱️  Toplam Süre: {elapsed:.1f} dakika")
+print(f"⏱️  Epoch Başına: {elapsed/len(acc):.1f} dakika")
+print(f"📊 En İyi Val Accuracy: {max(val_acc):.4f}")
+print(f"📉 En Düşük Val Loss: {min(val_loss):.4f}")
+print(f"💾 Model: 128.h5")
+print("="*60)
+
+
+
